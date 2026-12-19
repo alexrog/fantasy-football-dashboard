@@ -10,6 +10,8 @@ const DEFAULT_USERNAME = 'acrogers';
 const RESPONSE_TTL = 60;           // seconds the full response is reused
 const PLAYER_TEAM_TTL = 24 * 3600; // a player's NFL team barely changes
 const LAST_GOOD_TTL = 7 * 24 * 3600;
+const PROJECTIONS_TTL = 600;       // Sleeper projections move slowly
+const MAX_NEW_PLAYER_LOOKUPS = 25; // keeps one request well under the Workers subrequest cap
 
 const LEAGUE_SHORT_NAMES = {
   'Yes Fun League': 'Yes Fun',
@@ -73,16 +75,21 @@ async function buildNow(username) {
   if (!user || !user.user_id) throw new Error('user not found');
   const userId = user.user_id;
 
-  const [allLeagues, schedule] = await Promise.all([
+  const [allLeagues, schedule, projections] = await Promise.all([
     getJSON(`${SLEEPER}/user/${userId}/leagues/nfl/${season}`),
     loadSchedule(season, week, seasonType).catch(() => null),
+    getJSON(`${SLEEPER}/projections/nfl/${seasonType}/${season}/${week}`, PROJECTIONS_TTL).catch(() => null),
   ]);
   const leagues = (allLeagues || []).filter(lg => lg.status !== 'complete');
 
   const data = await Promise.all(leagues.map(lg => leagueData(lg, userId, week)));
-  const starters = data.flatMap(d => (d && d.myEntry && d.myEntry.starters) || []);
+  // My starters first, so they win the lookup budget; opponents' teams are only
+  // needed to tell which of their players' games are final.
+  const startersOf = key => data.flatMap(d => (d && d[key] && d[key].starters) || []);
+  const starters = [...startersOf('myEntry'), ...startersOf('oppEntry')];
   const teamOf = schedule ? await playerTeams(starters).catch(() => null) : null;
-  const rows = data.filter(Boolean).map(d => leagueRow(d, schedule, teamOf));
+  const ctx = { schedule, teamOf, projections };
+  const rows = data.filter(Boolean).map(d => leagueRow(d, ctx));
   return { updated: isoNow(), week, seasonType, leagues: rows };
 }
 
@@ -102,7 +109,8 @@ async function leagueData(lg, userId, week) {
   return { lg, rosters, users, myEntry, oppEntry };
 }
 
-function leagueRow({ lg, rosters, users, myEntry, oppEntry }, schedule, teamOf) {
+function leagueRow({ lg, rosters, users, myEntry, oppEntry }, ctx) {
+  const { schedule, teamOf, projections } = ctx;
   const row = {
     name: LEAGUE_SHORT_NAMES[lg.name] || lg.name,
     me: round2(myEntry ? myEntry.points : 0),
@@ -120,7 +128,41 @@ function leagueRow({ lg, rosters, users, myEntry, oppEntry }, schedule, teamOf) 
     const counts = starterCounts(myEntry.starters, teamOf, schedule);
     if (counts) Object.assign(row, counts);
   }
+
+  if (projections && myEntry) {
+    const scoring = lg.scoring_settings || {};
+    row.meProj = round2(teamProjection(myEntry, scoring, ctx));
+    row.themProj = oppEntry ? round2(teamProjection(oppEntry, scoring, ctx)) : null;
+  }
   return row;
+}
+
+// Same rule as the dashboard's "proj" total: a starter whose game is final
+// counts their actual points; everyone else counts their Sleeper projection
+// scored with this league's settings (0 if Sleeper has none, e.g. ruled out).
+function teamProjection(entry, scoring, { schedule, teamOf, projections }) {
+  let total = 0;
+  for (const pid of entry.starters || []) {
+    if (!pid || pid === '0') continue;
+    const team = teamOf && teamOf[pid];
+    const actual = entry.players_points && entry.players_points[pid];
+    if (team && schedule && schedule[team] === 'post' && typeof actual === 'number') {
+      total += actual;
+    } else {
+      total += scoreStats(projections[pid], scoring);
+    }
+  }
+  return total;
+}
+
+function scoreStats(stats, scoring) {
+  if (!stats) return 0;
+  let pts = 0;
+  for (const key in scoring) {
+    const v = stats[key];
+    if (typeof v === 'number') pts += v * scoring[key];
+  }
+  return pts;
 }
 
 // Counts starters whose game is live ("in") or hasn't kicked off ("pre").
@@ -148,10 +190,12 @@ async function playerTeams(pids) {
   const out = {};
   const missing = [];
   for (const pid of new Set(pids)) {
+    if (pid in out) continue;
     if (!pid || pid === '0') out[pid] = null;
     else if (/^[A-Z]{2,3}$/.test(pid)) out[pid] = pid; // team defense id is the team
     else if (pid in known) out[pid] = known[pid];
-    else missing.push(pid);
+    else if (missing.length < MAX_NEW_PLAYER_LOOKUPS) missing.push(pid);
+    // past the budget: left undefined this time, looked up on a later request
   }
   if (missing.length) {
     const found = await Promise.all(missing.map(pid =>
@@ -183,8 +227,10 @@ async function loadSchedule(season, week, seasonType) {
   return map;
 }
 
-async function getJSON(url) {
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+async function getJSON(url, edgeCacheTtl) {
+  const init = { headers: { Accept: 'application/json' } };
+  if (edgeCacheTtl) init.cf = { cacheTtl: edgeCacheTtl, cacheEverything: true };
+  const res = await fetch(url, init);
   if (!res.ok) throw new Error(`${res.status} ${url}`);
   return res.json();
 }
